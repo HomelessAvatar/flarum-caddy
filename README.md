@@ -154,5 +154,7 @@ When a new Flarum version (such as Flarum 2.0) is released:
 
 ## 📄 License
 
-This project is licensed under the [MIT License](LICENSE).
-Flarum is an open-source project licensed under the MIT License by the Flarum Foundation.
+[MIT License](LICENSE) © [HomelessAvatar](https://github.com/HomelessAvatar).
+
+- [Flarum](https://github.com/flarum/framework) — MIT
+- [Caddy](https://github.com/caddyserver/caddy) — Apache-2.0
