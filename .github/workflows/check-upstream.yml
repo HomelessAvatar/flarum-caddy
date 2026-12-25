@@ -13,6 +13,8 @@ permissions:
 jobs:
   check-upstream:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       caddy_updated: ${{ steps.check.outputs.caddy_updated }}
       f18_updated: ${{ steps.check.outputs.f18_updated }}
@@ -20,11 +22,16 @@ jobs:
       new_18_tag: ${{ steps.check.outputs.new_18_tag }}
       new_20_tag: ${{ steps.check.outputs.new_20_tag }}
       series_to_build: ${{ steps.check.outputs.series_to_build }}
+      target_ref: ${{ steps.check.outputs.target_ref }}
+      caddy_version: ${{ steps.check.outputs.caddy_version }}
+      flarum_18_version: ${{ steps.check.outputs.flarum_18_version }}
+      flarum_20_version: ${{ steps.check.outputs.flarum_20_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          fetch-tags: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
@@ -38,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 - << 'EOF'
-          import json, os, subprocess, urllib.request
+          import json, os, subprocess, urllib.error, urllib.request
 
           subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
           subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
@@ -51,6 +58,19 @@ jobs:
                   subprocess.run(["git", "commit", "-m", message], check=True)
                   return True
               return False
+
+          def docker_hub_tag_exists(tag):
+              url = f"https://hub.docker.com/v2/repositories/library/caddy/tags/{tag}"
+              req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Python"})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return resp.status == 200
+              except urllib.error.HTTPError as e:
+                  print(f"Docker Hub tag {tag} check returned HTTP {e.code}")
+                  return False
+              except Exception as e:
+                  print(f"Error checking Docker Hub tag {tag}: {e}")
+                  return False
 
           # 1. Check Caddy (caddyserver/caddy)
           curr_caddy = ""
@@ -74,11 +94,15 @@ jobs:
           print(f"Current Caddy: {curr_caddy} | Upstream Caddy: {latest_caddy}")
           caddy_updated = False
           if latest_caddy and latest_caddy != curr_caddy:
-              print(f"New Caddy release detected: {latest_caddy}")
-              with open(".caddy-version", "w") as f:
-                  f.write(latest_caddy + "\n")
-              commit_if_changed([".caddy-version"], f"ci(caddy): bump upstream Caddy to {latest_caddy}")
-              caddy_updated = True
+              clean_caddy = latest_caddy.lstrip("v")
+              if docker_hub_tag_exists(f"{clean_caddy}-alpine"):
+                  print(f"New Caddy release detected and Docker Hub base image is ready: {latest_caddy}")
+                  with open(".caddy-version", "w") as f:
+                      f.write(latest_caddy + "\n")
+                  commit_if_changed([".caddy-version"], f"ci(caddy): bump upstream Caddy to {latest_caddy}")
+                  caddy_updated = True
+              else:
+                  print(f"New Caddy release {latest_caddy} detected, but Docker Hub tag caddy:{clean_caddy}-alpine is not ready yet. Will retry next run.")
 
           # 2. Check Flarum from Packagist (official canonical registry)
           flarum_req = urllib.request.Request("https://repo.packagist.org/p2/flarum/core.json", headers={"User-Agent": "Python"})
@@ -140,6 +164,10 @@ jobs:
           if f20_updated and latest_20 not in existing_tags:
               subprocess.run(["git", "push", "origin", latest_20], check=True)
 
+          pushed_sha = ""
+          if diff_origin or caddy_updated or f18_updated or f20_updated:
+              pushed_sha = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
+
           # Determine series to build
           if caddy_updated:
               series_to_build = "all"
@@ -152,6 +180,10 @@ jobs:
           else:
               series_to_build = ""
 
+          effective_caddy = latest_caddy if caddy_updated else curr_caddy
+          effective_18 = latest_18 if f18_updated else curr_18
+          effective_20 = latest_20 if f20_updated else curr_20
+
           # Write GitHub step outputs
           gh_out = os.environ.get("GITHUB_OUTPUT", "")
           if gh_out:
@@ -162,12 +194,112 @@ jobs:
                   out.write(f"new_18_tag={latest_18 if f18_updated else ''}\n")
                   out.write(f"new_20_tag={latest_20 if f20_updated else ''}\n")
                   out.write(f"series_to_build={series_to_build}\n")
+                  out.write(f"target_ref={pushed_sha}\n")
+                  out.write(f"caddy_version={effective_caddy}\n")
+                  out.write(f"flarum_18_version={effective_18}\n")
+                  out.write(f"flarum_20_version={effective_20}\n")
           EOF
 
   build-and-publish:
     needs: check-upstream
     if: needs.check-upstream.outputs.caddy_updated == 'true' || needs.check-upstream.outputs.f18_updated == 'true' || needs.check-upstream.outputs.f20_updated == 'true'
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/docker-publish.yml
     with:
       series: ${{ needs.check-upstream.outputs.series_to_build }}
       target_tag: ${{ needs.check-upstream.outputs.new_18_tag || needs.check-upstream.outputs.new_20_tag }}
+      target_ref: ${{ needs.check-upstream.outputs.target_ref }}
+
+  create-release:
+    needs: [check-upstream, build-and-publish]
+    if: needs.build-and-publish.result == 'success' && (needs.check-upstream.outputs.caddy_updated == 'true' || needs.check-upstream.outputs.f18_updated == 'true' || needs.check-upstream.outputs.f20_updated == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      CADDY_UPDATED: ${{ needs.check-upstream.outputs.caddy_updated }}
+      F18_UPDATED: ${{ needs.check-upstream.outputs.f18_updated }}
+      F20_UPDATED: ${{ needs.check-upstream.outputs.f20_updated }}
+      CADDY_VER: ${{ needs.check-upstream.outputs.caddy_version }}
+      F18_TAG: ${{ needs.check-upstream.outputs.new_18_tag || needs.check-upstream.outputs.flarum_18_version }}
+      F20_TAG: ${{ needs.check-upstream.outputs.new_20_tag || needs.check-upstream.outputs.flarum_20_version }}
+    steps:
+      - name: Create or update GitHub Releases
+        run: |
+          python3 - << 'PYEOF'
+          import os, subprocess
+
+          repo = os.environ["REPO"]
+          caddy_updated = os.environ["CADDY_UPDATED"] == "true"
+          f18_updated = os.environ["F18_UPDATED"] == "true"
+          f20_updated = os.environ["F20_UPDATED"] == "true"
+          caddy_ver = os.environ["CADDY_VER"]
+          f18_tag = os.environ["F18_TAG"]
+          f20_tag = os.environ["F20_TAG"]
+
+          targets = []
+          if (f18_updated or caddy_updated) and f18_tag:
+              targets.append(("1.8", f18_tag))
+          if (f20_updated or caddy_updated) and f20_tag:
+              targets.append(("2.0", f20_tag))
+
+          for series, tag in targets:
+              clean_ver = tag.lstrip("v")
+              is_prerelease = any(tok in tag.lower() for tok in ("-alpha", "-beta", "-rc"))
+
+              if series == "1.8":
+                  pull_lines = [
+                      f"docker pull ghcr.io/homelessavatar/flarum-caddy:{clean_ver}",
+                      "docker pull ghcr.io/homelessavatar/flarum-caddy:1.8",
+                      "docker pull ghcr.io/homelessavatar/flarum-caddy:latest",
+                  ]
+              else:
+                  extra_tag = "2.0-rc" if is_prerelease else "2.0-latest"
+                  pull_lines = [
+                      f"docker pull ghcr.io/homelessavatar/flarum-caddy:{clean_ver}",
+                      "docker pull ghcr.io/homelessavatar/flarum-caddy:2.0",
+                      f"docker pull ghcr.io/homelessavatar/flarum-caddy:{extra_tag}",
+                  ]
+
+              notes = "\n".join([
+                  f"Automated multi-architecture (`linux/amd64`, `linux/arm64`) Flarum {series} image powered by Alpine Linux, PHP 8.4-FPM, and Caddy v2.",
+                  "",
+                  "## Included Versions",
+                  f"- **Flarum:** [{tag}](https://github.com/flarum/framework/releases/tag/{tag})",
+                  f"- **Caddy:** [{caddy_ver}](https://github.com/caddyserver/caddy/releases/tag/{caddy_ver})",
+                  "",
+                  "## Docker Pull",
+                  "```bash",
+                  *pull_lines,
+                  "```",
+                  "",
+              ])
+
+              notes_path = f"/tmp/release-notes-{series}.md"
+              with open(notes_path, "w", encoding="utf-8") as f:
+                  f.write(notes)
+
+              title = f"Flarum {tag} (Caddy {caddy_ver})"
+              view_res = subprocess.run(
+                  ["gh", "release", "view", tag, "-R", repo],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              if view_res.returncode == 0:
+                  cmd = ["gh", "release", "edit", tag, "-R", repo, "--title", title, "--notes-file", notes_path]
+              else:
+                  cmd = ["gh", "release", "create", tag, "-R", repo, "--title", title, "--notes-file", notes_path]
+                  if is_prerelease:
+                      cmd.append("--prerelease")
+                  elif series == "2.0":
+                      cmd.append("--latest")
+                  else:
+                      cmd.append("--latest=false")
+
+              print("Running:", " ".join(cmd))
+              subprocess.run(cmd, check=True)
+          PYEOF
